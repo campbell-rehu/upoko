@@ -22,6 +22,20 @@ export function displaySearchResults(searchResults: AudibleSearchResponse): void
       ? product.authors.map((author) => author.name).join(", ")
       : "Unknown";
     console.log(`Author(s): ${authorNames}`);
+    const narratorNames = product.narrators
+      ? product.narrators.map((narrator) => narrator.name).join(", ")
+      : "";
+    if (narratorNames) {
+      console.log(`Narrator(s): ${narratorNames}`);
+    }
+    if (product.release_date) {
+      console.log(`Release year: ${product.release_date.slice(0, 4)}`);
+    }
+    if (product.runtime_length_min) {
+      const hours = Math.floor(product.runtime_length_min / 60);
+      const minutes = product.runtime_length_min % 60;
+      console.log(`Runtime: ${hours}h ${minutes}m`);
+    }
     console.log(`ASIN: ${product.asin}`);
     console.log("----------------------------------------");
   });

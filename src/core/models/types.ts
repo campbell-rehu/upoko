@@ -8,6 +8,7 @@ export interface AudibleProduct {
   }[];
   publisher_summary: string;
   release_date: string;
+  runtime_length_min?: number;
   thesaurus_subject_keywords: string[];
   narrators: { name: string }[];
 }

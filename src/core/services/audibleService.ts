@@ -6,31 +6,55 @@ import {
   ChaptersResponse,
 } from "../models/types.js";
 
-type AudibleUrlInput =
-  | { asin: string; keywords?: never }
-  | { asin?: never; keywords: string };
+export interface AudibleSearchQuery {
+  keywords?: string;
+  title?: string;
+  author?: string;
+}
 
-const getAudibleUrl = ({ asin, keywords }: AudibleUrlInput): string => {
+type AudibleUrlInput =
+  | { asin: string }
+  | ({ asin?: never } & AudibleSearchQuery);
+
+export function buildAudibleSearchUrl(query: AudibleSearchQuery): string {
   const base = "https://api.audible.com/1.0/catalog/products";
   const responseGroups =
     "contributors,product_attrs,product_desc,product_extended_attrs,series";
-  if (asin) {
-    return `${base}/${asin}?response_groups=${responseGroups}`;
+  const params = new URLSearchParams({
+    response_groups: responseGroups,
+    num_results: "10",
+    products_sort_by: "Relevance",
+  });
+
+  for (const [key, value] of Object.entries(query)) {
+    if (value?.trim()) {
+      params.set(key, value.trim());
+    }
   }
-  return `${base}?response_groups=${responseGroups}&num_results=10&products_sort_by=Relevance&keywords=${keywords}`;
+
+  return `${base}?${params.toString()}`;
+}
+
+function getAudibleUrl(input: AudibleUrlInput): string {
+  if (typeof input.asin === "string") {
+    const responseGroups =
+      "contributors,product_attrs,product_desc,product_extended_attrs,series";
+    return `https://api.audible.com/1.0/catalog/products/${encodeURIComponent(input.asin)}?response_groups=${responseGroups}`;
+  }
+  return buildAudibleSearchUrl(input);
 };
 
 /**
- * Search for audiobooks on Audible with given keywords
- * @param keywords Search terms to find audiobooks
+ * Search for audiobooks on Audible. Results retain the order returned by Audible.
+ * @param query Search keywords or structured title/author terms
  * @returns Promise containing the search results
  */
 export async function searchAudibleBooks(
-  keywords: string,
+  query: string | AudibleSearchQuery,
 ): Promise<AudibleSearchResponse> {
   try {
-    const encodedKeywords = encodeURIComponent(keywords);
-    const url = getAudibleUrl({ keywords: encodedKeywords });
+    const searchQuery = typeof query === "string" ? { keywords: query } : query;
+    const url = buildAudibleSearchUrl(searchQuery);
 
     const response = await axios.get<AudibleSearchResponse>(url, {
       headers: {
