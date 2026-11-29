@@ -14,6 +14,7 @@ import {
   getChaptersByAsin,
   getImageFromUrl,
 } from "../../core/services/audibleService.js";
+import type { AudibleSearchQuery } from "../../core/services/audibleService.js";
 import {
   isFileProcessed,
   markFileProcessed,
@@ -24,11 +25,12 @@ import {
   readProcessedLog,
 } from "../../core/services/fileService.js";
 import { 
-  AudibleSearchResponse, 
-  ChapterSplitConfig, 
-  SplitOptions, 
-  AudioFormat 
+  AudibleSearchResponse,
+  ChapterSplitConfig,
+  SplitOptions,
+  AudioFormat,
 } from "../../core/models/types.js";
+import type { AudibleProduct } from "../../core/models/types.js";
 import { displaySearchResults, displayProductDetail } from "../ui/display.js";
 import {
   question,
@@ -38,6 +40,25 @@ import {
 } from "../ui/prompts.js";
 import { mapAndJoinOnField } from "../../util.js";
 import { splitAudioByChapters } from "../../core/processors/audioSplitter.js";
+
+export interface ProcessOptions {
+  asin?: string;
+  title?: string;
+  author?: string;
+  outputDir?: string;
+  nonInteractive?: boolean;
+  copyInputToOutput?: boolean;
+}
+
+export interface ProcessResult {
+  status: "success" | "skipped" | "selection_required" | "failed";
+  inputPath: string;
+  outputPath?: string;
+  asin?: string;
+  title?: string;
+  candidates?: AudibleProduct[];
+  error?: string;
+}
 
 /**
  * Display search results and prompt for selection or manual keyword input
@@ -68,6 +89,46 @@ async function handleSearchResults(
   return searchResults.products[selectedIndex].asin;
 }
 
+async function selectAudibleProduct(
+  options: ProcessOptions,
+  fallbackKeywords: string,
+): Promise<
+  | { asin: string }
+  | { status: "selection_required"; candidates: AudibleProduct[] }
+> {
+  if (options.asin) {
+    return { asin: options.asin };
+  }
+
+  let query: string | AudibleSearchQuery =
+    options.title || options.author
+      ? { title: options.title, author: options.author }
+      : fallbackKeywords;
+
+  while (true) {
+    const queryDescription =
+      typeof query === "string"
+        ? query
+        : [query.title, query.author].filter(Boolean).join(" ");
+    console.log(`   🔍 Searching: "${queryDescription}"`);
+
+    const searchResults = await searchAudibleBooks(query);
+    if (options.nonInteractive) {
+      return {
+        status: "selection_required",
+        candidates: searchResults.products,
+      };
+    }
+
+    const selectedAsin = await handleSearchResults(searchResults);
+    if (selectedAsin !== null) {
+      return { asin: selectedAsin };
+    }
+
+    query = await promptForManualKeywords();
+  }
+}
+
 /**
  * Process a single file to get chapters information and add tags
  * @param dryRunMode Whether to run in dry mode
@@ -84,19 +145,30 @@ export async function processFile(
   logFilePath: string,
   skipProcessed: boolean = false,
   splitAfterTagging: boolean = false,
-): Promise<void> {
+  options: ProcessOptions = {},
+): Promise<ProcessResult> {
   const filename = path.basename(filePath);
+  const outputDir = options.outputDir ?? "./output";
+  let workingFilePath = filePath;
   console.log(`\n📖 "${filename}"`);
 
   // Initial check for already processed files
-  if (skipProcessed && (await isFileProcessed(logFilePath, filename))) {
+  if (
+    skipProcessed &&
+    ((await isFileProcessed(logFilePath, originalFilePath)) ||
+      (await isFileProcessed(logFilePath, filename)))
+  ) {
     console.log(`   ⏭️ Already processed, skipping...`);
-    return;
+    return { status: "skipped", inputPath: originalFilePath };
   }
 
   let selectedAsin: string | null = null;
   let success = false;
   let title = "";
+  let result: ProcessResult = {
+    status: "failed",
+    inputPath: originalFilePath,
+  };
 
   try {
     if (
@@ -105,42 +177,40 @@ export async function processFile(
     ) {
       title = filename;
       success = true;
+      result = { status: "skipped", inputPath: originalFilePath };
       console.log("   ⏭️ Valid embedded chapters found; leaving file unchanged.");
-      return;
+      return result;
     }
 
-    // Extract keywords from filename
-    let keywords = filenameToKeywords(filename);
-    console.log(`   🔍 Searching: "${keywords}"`);
-
-    let manualSearch = false;
-
-    do {
-      // If manual search was requested, ask for new keywords
-      if (manualSearch) {
-        keywords = await promptForManualKeywords();
-        console.log(`   🔍 Searching: "${keywords}"`);
-      }
-
-      // First API call: Search for products
-      const searchResults = await searchAudibleBooks(keywords);
-
-      // Display results and get user selection
-      selectedAsin = await handleSearchResults(searchResults);
-      manualSearch = selectedAsin === null;
-    } while (manualSearch);
+    const selection = await selectAudibleProduct(
+      options,
+      filenameToKeywords(filename),
+    );
+    if ("status" in selection) {
+      result = {
+        status: selection.status,
+        inputPath: originalFilePath,
+        candidates: selection.candidates,
+      };
+      return result;
+    }
+    selectedAsin = selection.asin;
+    if (options.copyInputToOutput) {
+      workingFilePath = path.join(outputDir, filename);
+      await run(dryRunMode, copyFile, filePath, workingFilePath);
+    }
 
     // Get product details and book information
     const [productDetail, bookInfo] = await Promise.all([
-      getProductByAsin(selectedAsin!),
-      getBookInfo(selectedAsin!),
+      getProductByAsin(selectedAsin),
+      getBookInfo(selectedAsin),
     ]);
 
     displayProductDetail(productDetail);
 
     console.log("   📥 Fetching chapters and artwork...");
     const [chaptersData, image] = await Promise.all([
-      getChaptersByAsin(selectedAsin!),
+      getChaptersByAsin(selectedAsin),
       getImageFromUrl(bookInfo.image),
     ]);
 
@@ -148,11 +218,11 @@ export async function processFile(
     const metadata = buildAudioMetadata(productDetail, bookInfo, chaptersData, image);
 
     // Process the audio file
-    await processAudioFile(dryRunMode, filePath, metadata);
+    await processAudioFile(dryRunMode, workingFilePath, metadata);
 
     // Generate output filename and rename
     console.log("   ✅ Tagging complete!");
-    const ext = path.extname(filePath).replace(".", "");
+    const ext = path.extname(workingFilePath).replace(".", "");
     const authors = mapAndJoinOnField()(productDetail.product.authors ?? []);
     const releaseYear = new Date(productDetail.product.release_date)
       .getFullYear()
@@ -160,26 +230,35 @@ export async function processFile(
     
     title = productDetail.product.title;
     const outputFilename = generateOutputFilename(title, authors, releaseYear, ext);
-    const outputPath = path.join("./output", outputFilename);
+    const outputPath = path.join(outputDir, outputFilename);
     
-    run(dryRunMode, renameFile, filePath, outputPath);
+    await run(dryRunMode, renameFile, workingFilePath, outputPath);
 
     success = true;
+    result = {
+      status: "success",
+      inputPath: originalFilePath,
+      outputPath,
+      asin: selectedAsin,
+      title,
+    };
     
     // If splitting is requested, split the tagged file into chapters
     if (splitAfterTagging && success) {
-      const taggedFilePath = dryRunMode ? filePath : outputPath;
+      const taggedFilePath = dryRunMode ? workingFilePath : outputPath;
       
       // Ask user for confirmation before splitting
-      const splitConfirm = await question(
-        `\nSplit "${title}" into ${chaptersData.chapters.length} chapter files? (y/n): `
-      );
+      const splitConfirm = options.nonInteractive
+        ? "y"
+        : await question(
+            `\nSplit "${title}" into ${chaptersData.chapters.length} chapter files? (y/n): `,
+          );
       
       if (splitConfirm.toLowerCase() === 'y' || splitConfirm.toLowerCase() === 'yes') {
         try {
           // Create split output directory
           const splitOutputDir = await createOutputDirectory(
-            "./output/split",
+            path.join(outputDir, "split"),
             title,
             dryRunMode
           );
@@ -227,23 +306,41 @@ export async function processFile(
     if (error instanceof Error) {
       if (error.message === "User chose to skip this file") {
         console.log("Skipping this file and continuing to the next one.");
+        result = { status: "skipped", inputPath: originalFilePath };
       } else {
         console.error(`Error processing file ${filename}:`, error.message);
+        result = {
+          status: "failed",
+          inputPath: originalFilePath,
+          asin: selectedAsin ?? undefined,
+          title: title || undefined,
+          error: error.message,
+        };
       }
     } else {
       console.error(`Unknown error processing file ${filename}`);
+      result = {
+        status: "failed",
+        inputPath: originalFilePath,
+        asin: selectedAsin ?? undefined,
+        title: title || undefined,
+        error: String(error),
+      };
     }
   } finally {
-    run(
-      dryRunMode,
-      markFileProcessed,
-      logFilePath,
-      originalFilePath,
-      selectedAsin ?? "",
-      title,
-      success,
-    );
+    if (result.status !== "selection_required") {
+      await run(
+        dryRunMode,
+        markFileProcessed,
+        logFilePath,
+        originalFilePath,
+        selectedAsin ?? "",
+        title,
+        success,
+      );
+    }
   }
+  return result;
 }
 
 /**
@@ -254,7 +351,8 @@ export async function processFolder(
   folderPath: string,
   logFilePath: string,
   skipProcessed: boolean = false,
-): Promise<void> {
+  options: ProcessOptions = {},
+): Promise<ProcessResult[]> {
   const files = (await getAudioFiles(folderPath)).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
   );
@@ -272,43 +370,46 @@ export async function processFolder(
   }
   if (filesWithValidChapters.size === files.length) {
     console.log("   All files already have valid chapters; no Audible lookup needed.");
-    return;
+    return files.map((filename) => ({
+      status: "skipped" as const,
+      inputPath: path.join(folderPath, filename),
+    }));
   }
 
   const folderName = path.basename(path.resolve(folderPath));
-  let keywords = filenameToKeywords(folderName);
-  let selectedAsin: string | null = null;
-  let manualSearch = false;
-
   console.log(`\n📁 Audiobook folder: "${folderName}" (${files.length} files)`);
-  do {
-    if (manualSearch) {
-      keywords = await promptForManualKeywords();
-    }
-    console.log(`   🔍 Searching: "${keywords}"`);
-    const searchResults = await searchAudibleBooks(keywords);
-    selectedAsin = await handleSearchResults(searchResults);
-    manualSearch = selectedAsin === null;
-  } while (manualSearch);
+  const selection = await selectAudibleProduct(
+    options,
+    filenameToKeywords(folderName),
+  );
+  if ("status" in selection) {
+    return [{
+      status: selection.status,
+      inputPath: folderPath,
+      candidates: selection.candidates,
+    }];
+  }
+  const selectedAsin = selection.asin;
 
   const [productDetail, bookInfo] = await Promise.all([
-    getProductByAsin(selectedAsin!),
-    getBookInfo(selectedAsin!),
+    getProductByAsin(selectedAsin),
+    getBookInfo(selectedAsin),
   ]);
   displayProductDetail(productDetail);
 
   console.log("   📥 Fetching chapters and artwork...");
   const [chaptersData, image] = await Promise.all([
-    getChaptersByAsin(selectedAsin!),
+    getChaptersByAsin(selectedAsin),
     getImageFromUrl(bookInfo.image),
   ]);
   const bookMetadata = buildAudioMetadata(productDetail, bookInfo, chaptersData, image);
   const outputDir = await createOutputDirectory(
-    "./output",
+    options.outputDir ?? "./output",
     productDetail.product.title,
     dryRunMode,
   );
   const log = await readProcessedLog(logFilePath);
+  const results: ProcessResult[] = [];
 
   for (let index = 0; index < files.length; index++) {
     const filename = files[index];
@@ -317,11 +418,13 @@ export async function processFolder(
     console.log(`\n📖 [${index + 1}/${files.length}] "${filename}"`);
 
     if (filesWithValidChapters.has(filename)) {
+      results.push({ status: "skipped", inputPath: sourcePath });
       continue;
     }
 
     if (skipProcessed && log.processedFiles[logKey]?.success === true) {
       console.log("   ⏭️ Already processed, skipping...");
+      results.push({ status: "skipped", inputPath: sourcePath });
       continue;
     }
 
@@ -338,17 +441,31 @@ export async function processFolder(
           },
         }
       : bookMetadata;
-    let success = false;
+    let result: ProcessResult = {
+      status: "failed",
+      inputPath: sourcePath,
+      outputPath,
+      asin: selectedAsin,
+      title: productDetail.product.title,
+    };
 
     try {
       await run(dryRunMode, copyFile, sourcePath, outputPath);
       await processAudioFile(dryRunMode, outputPath, metadata);
-      success = true;
+      result = {
+        status: "success",
+        inputPath: sourcePath,
+        outputPath,
+        asin: selectedAsin,
+        title: productDetail.product.title,
+      };
       console.log("   ✅ Tagging complete!");
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result.error = message;
       console.error(
         `Error processing file ${filename}:`,
-        error instanceof Error ? error.message : error,
+        message,
       );
     } finally {
       await run(
@@ -356,10 +473,13 @@ export async function processFolder(
         markFileProcessed,
         logFilePath,
         logKey,
-        selectedAsin!,
+        selectedAsin,
         productDetail.product.title,
-        success,
+        result.status === "success",
       );
     }
+    results.push(result);
   }
+
+  return results;
 }

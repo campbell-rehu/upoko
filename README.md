@@ -69,6 +69,37 @@ multi-file folders, file names are used as track titles and whole-book chapter
 timestamps are not applied to individual tracks. Loose audio files directly in
 `input/` continue to be processed individually.
 
+### Automation and Audible Edition Selection
+
+When processing interactively, Upoko displays Audible results in the order
+returned by Audible and lets the user choose an edition. It does not rank or
+automatically select a candidate. Supply a title and author to search using
+those fields instead of deriving one keyword query from the filename:
+
+```bash
+node dist/src/index.js process \
+  --input ./my-book.m4b \
+  --output ./tagged \
+  --title "My Book" \
+  --author "A. Writer"
+```
+
+For automation, `--non-interactive` (or `--json`) never prompts. Without an
+ASIN, it returns the Audible candidates with `status: "selection_required"`.
+Pass the user's chosen ASIN to process the file:
+
+```bash
+node dist/src/index.js process \
+  --input ./my-book.m4b \
+  --output ./tagged \
+  --asin B012345678 \
+  --json
+```
+
+The JSON response reports the status and input/output paths. `selection_required`
+uses exit code 2; processing failures use exit code 1. Input and output paths
+are resolved explicitly, independent of the current working directory.
+
 ### Split Command (Split into Chapters)
 
 Split audiobooks into individual chapter files:
