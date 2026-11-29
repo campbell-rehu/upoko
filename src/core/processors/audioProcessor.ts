@@ -1,7 +1,32 @@
 import path from "path";
+import fs from "fs/promises";
 import NodeID3 from "node-id3";
 import { run } from "../../util.js";
 import { AudioMetadata } from "./metadataBuilder.js";
+import { FFmpegService } from "../services/ffmpegService.js";
+import { validateChapters } from "./chapterValidator.js";
+
+export async function hasValidEmbeddedChapters(filePath: string): Promise<boolean> {
+  const extension = path.extname(filePath).toLowerCase();
+  if (extension !== ".m4b" && extension !== ".m4a") {
+    return false;
+  }
+
+  const chapters = await FFmpegService.extractChaptersFromM4B(filePath);
+  if (!chapters?.length) {
+    return false;
+  }
+
+  const audioInfo = await FFmpegService.getAudioInfo(filePath);
+  const validation = validateChapters(chapters, audioInfo.duration);
+  if (!validation.isValid) {
+    console.warn(
+      `Embedded chapters in "${path.basename(filePath)}" are invalid; processing will replace them.`,
+      validation.errors,
+    );
+  }
+  return validation.isValid;
+}
 
 /**
  * Add tags to an MP3 file
@@ -35,11 +60,31 @@ export function removeTags(mp3file: any): void {
  * @param filePath Path to the audio file
  * @param metadata The metadata to apply
  */
-export function processAudioFile(
+export async function processAudioFile(
   dryRunMode: boolean,
   filePath: string,
   metadata: any,
-): void {
+): Promise<void> {
+  const extension = path.extname(filePath).toLowerCase();
+  if (extension === ".m4b" || extension === ".m4a") {
+    if (dryRunMode) {
+      return;
+    }
+
+    const tempDir = await fs.mkdtemp(
+      path.join(path.dirname(filePath), ".upoko-"),
+    );
+    const stagedPath = path.join(tempDir, path.basename(filePath));
+    try {
+      await FFmpegService.addMetadataToFile(filePath, stagedPath, metadata);
+      await FFmpegService.getAudioInfo(stagedPath);
+      await fs.rename(stagedPath, filePath);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+    return;
+  }
+
   run(dryRunMode, removeTags, filePath);
   run(dryRunMode, addTags, metadata, filePath);
 }

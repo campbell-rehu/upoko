@@ -1,7 +1,11 @@
 import path from "path";
 import fs from "fs/promises";
 import { run } from "../../util.js";
-import { filenameToKeywords, processAudioFile } from "../../core/processors/audioProcessor.js";
+import {
+  filenameToKeywords,
+  hasValidEmbeddedChapters,
+  processAudioFile,
+} from "../../core/processors/audioProcessor.js";
 import { buildAudioMetadata, generateOutputFilename } from "../../core/processors/metadataBuilder.js";
 import {
   searchAudibleBooks,
@@ -95,6 +99,16 @@ export async function processFile(
   let title = "";
 
   try {
+    if (
+      !splitAfterTagging &&
+      await hasValidEmbeddedChapters(filePath)
+    ) {
+      title = filename;
+      success = true;
+      console.log("   ⏭️ Valid embedded chapters found; leaving file unchanged.");
+      return;
+    }
+
     // Extract keywords from filename
     let keywords = filenameToKeywords(filename);
     console.log(`   🔍 Searching: "${keywords}"`);
@@ -134,7 +148,7 @@ export async function processFile(
     const metadata = buildAudioMetadata(productDetail, bookInfo, chaptersData, image);
 
     // Process the audio file
-    processAudioFile(dryRunMode, filePath, metadata);
+    await processAudioFile(dryRunMode, filePath, metadata);
 
     // Generate output filename and rename
     console.log("   ✅ Tagging complete!");
@@ -248,6 +262,19 @@ export async function processFolder(
     throw new Error(`No audio files found in folder: ${folderPath}`);
   }
 
+  const filesWithValidChapters = new Set<string>();
+  for (const filename of files) {
+    const sourcePath = path.join(folderPath, filename);
+    if (await hasValidEmbeddedChapters(sourcePath)) {
+      filesWithValidChapters.add(filename);
+      console.log(`   ⏭️ "${filename}" has valid embedded chapters; preserving it.`);
+    }
+  }
+  if (filesWithValidChapters.size === files.length) {
+    console.log("   All files already have valid chapters; no Audible lookup needed.");
+    return;
+  }
+
   const folderName = path.basename(path.resolve(folderPath));
   let keywords = filenameToKeywords(folderName);
   let selectedAsin: string | null = null;
@@ -289,6 +316,10 @@ export async function processFolder(
     const logKey = path.relative(process.cwd(), sourcePath);
     console.log(`\n📖 [${index + 1}/${files.length}] "${filename}"`);
 
+    if (filesWithValidChapters.has(filename)) {
+      continue;
+    }
+
     if (skipProcessed && log.processedFiles[logKey]?.success === true) {
       console.log("   ⏭️ Already processed, skipping...");
       continue;
@@ -311,7 +342,7 @@ export async function processFolder(
 
     try {
       await run(dryRunMode, copyFile, sourcePath, outputPath);
-      processAudioFile(dryRunMode, outputPath, metadata);
+      await processAudioFile(dryRunMode, outputPath, metadata);
       success = true;
       console.log("   ✅ Tagging complete!");
     } catch (error) {
